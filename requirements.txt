@@ -1,1 +1,2 @@
 python-telegram-bot>=21.6,<23
+psycopg[binary]>=3.1
