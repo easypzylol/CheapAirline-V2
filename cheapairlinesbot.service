@@ -1,0 +1,13 @@
+[Unit]
+Description=CheapAirlinesBot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/home/ubuntu/CheapAirlinesBot-v2
+ExecStart=/home/ubuntu/CheapAirlinesBot-v2/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+User=ubuntu
+
+[Install]
+WantedBy=multi-user.target
