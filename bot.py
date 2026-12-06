@@ -1,4 +1,4 @@
-"""CheapAirlinesBot v2 - funnel + analytics bot (python-telegram-bot v21+, long polling)."""
+"""CheapAirlinesBot v2.1 - funnel, analytics, and direct admin query routing (python-telegram-bot v21+)."""
 import asyncio
 import csv
 import html
@@ -16,22 +16,26 @@ from telegram.constants import ChatMemberStatus as S, ParseMode
 from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler,
-    ContextTypes,
+    ContextTypes, MessageHandler, filters,
 )
+
 
 # ---------- config (env vars, optional .env file) ----------
 def load_dotenv(path=".env"):
     if os.path.exists(path):
-        for line in open(path, encoding="utf-8"):
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
 
 load_dotenv()
 TOKEN = os.environ["BOT_TOKEN"]
 ADMINS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
-CHANNEL = os.environ.get("CHANNEL", "@senseiRedirect")          # used for membership check
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "YourAdminUsername").lstrip("@")
+CHANNEL = os.environ.get("CHANNEL", "@senseiRedirect")
 CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "https://t.me/senseiRedirect")
 DB_PATH = os.environ.get("DB_PATH", "data/bot.db")
 
@@ -54,14 +58,18 @@ CREATE TABLE IF NOT EXISTS chats(chat_id INTEGER PRIMARY KEY, title TEXT);
 """)
 conn.commit()
 
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
 
 def is_admin(update: Update) -> bool:
     return bool(update.effective_user and update.effective_user.id in ADMINS)
 
+
 # ---------- membership helpers ----------
 IN = {S.MEMBER, S.ADMINISTRATOR, S.OWNER}
+
 
 async def in_channel(bot, user_id: int) -> bool:
     try:
@@ -71,12 +79,46 @@ async def in_channel(bot, user_id: int) -> bool:
         log.warning("membership check failed (is the bot admin in %s?): %s", CHANNEL, e)
         return False
 
-# ---------- /start ----------
+
+# ---------- /start & keyboard ----------
 def keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Join Channel", url=CHANNEL_LINK)],
+        [
+            InlineKeyboardButton("📢 Join Channel", url=CHANNEL_LINK),
+            InlineKeyboardButton("💬 Direct to Admin", url=f"https://t.me/{ADMIN_USERNAME}"),
+        ],
         [InlineKeyboardButton("✅ I joined", callback_data="check")],
     ])
+
+
+def build_welcome_text(name: str, returning: bool = False) -> str:
+    admin_at = f"@{html.escape(ADMIN_USERNAME)}"
+    ch_link = html.escape(CHANNEL_LINK)
+    greeting = (
+        f"🎉 <b>Welcome back to our Travel Deals Bot, {name} 🔥!</b>"
+        if returning
+        else f"🎉 <b>Welcome to our Travel Deals Bot, {name} 🔥!</b>"
+    )
+    return (
+        f"{greeting}\n\n"
+        f"✈️ Get ready for amazing travel deals and exclusive offers!\n"
+        f"📢 Join our channel for the latest updates: {ch_link}\n\n"
+        f"🌍 <b>What we send:</b>\n"
+        f"• Flight deals and discounts\n"
+        f"• Hotel offers\n"
+        f"• Travel packages\n"
+        f"• Last-minute deals\n\n"
+        f"Start your journey with us! 🧳\n\n"
+        f"<b>Direct to Admin ({admin_at}):</b> Send your full request right here and it goes straight to me:\n"
+        f"• <b>Name:</b>\n"
+        f"• <b>Email:</b>\n"
+        f"• <b>Hotel:</b> <i>(if needed)</i>\n"
+        f"• <b>Flight:</b> Airline(s) • Date &amp; Time • Screenshot <i>(if available)</i>\n"
+        f"• <b>Food:</b> No specific\n"
+        f"• <b>Any other services:</b>\n\n"
+        f"Need instant help? Ping {admin_at} anytime."
+    )
+
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
@@ -85,33 +127,103 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     joined = await in_channel(ctx.bot, u.id)
     with conn:
         row = conn.execute("SELECT 1 FROM users WHERE user_id=?", (u.id,)).fetchone()
-        if row:   # keep the ORIGINAL source; only refresh profile data
-            conn.execute("UPDATE users SET username=?, first_name=?, last_seen=?, blocked=0, "
-                         "joined_channel=? WHERE user_id=?",
-                         (u.username, u.first_name, now(), int(joined), u.id))
+        if row:
+            conn.execute(
+                "UPDATE users SET username=?, first_name=?, last_seen=?, blocked=0, "
+                "joined_channel=? WHERE user_id=?",
+                (u.username, u.first_name, now(), int(joined), u.id),
+            )
         else:
-            conn.execute("INSERT INTO users(user_id,username,first_name,source,first_seen,"
-                         "last_seen,joined_channel) VALUES(?,?,?,?,?,?,?)",
-                         (u.id, u.username, u.first_name, source, now(), now(), int(joined)))
+            conn.execute(
+                "INSERT INTO users(user_id,username,first_name,source,first_seen,"
+                "last_seen,joined_channel) VALUES(?,?,?,?,?,?,?)",
+                (u.id, u.username, u.first_name, source, now(), now(), int(joined)),
+            )
     name = html.escape(u.first_name or "there")
-    if joined:
-        text = f"👋 Welcome back, <b>{name}</b>! You're already in our channel 🎉"
-    else:
-        text = (f"🎉 Welcome, <b>{name}</b>!\n\n"
-                "✈️ Flight deals and discounts\n🏨 Hotel offers\n"
-                "🧳 Travel packages\n⚡ Last-minute deals\n\n"
-                "Join our channel so you don't miss anything:")
+    text = build_welcome_text(name, returning=bool(row))
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard())
+
 
 async def check_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     joined = await in_channel(ctx.bot, q.from_user.id)
     with conn:
-        conn.execute("UPDATE users SET joined_channel=? WHERE user_id=?",
-                     (int(joined), q.from_user.id))
-    await q.answer("✅ Thanks for joining!" if joined else
-                   "❌ I can't see you in the channel yet - tap Join Channel first.",
-                   show_alert=True)
+        conn.execute(
+            "UPDATE users SET joined_channel=? WHERE user_id=?",
+            (int(joined), q.from_user.id),
+        )
+    await q.answer(
+        "✅ Thanks for joining!" if joined
+        else "❌ I can't see you in the channel yet - tap Join Channel first.",
+        show_alert=True,
+    )
+
+
+# ---------- forward user queries to admins ----------
+async def handle_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg or is_admin(update):
+        return
+
+    u = update.effective_user
+    with conn:
+        row = conn.execute("SELECT source FROM users WHERE user_id=?", (u.id,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE users SET username=?, first_name=?, last_seen=?, blocked=0 WHERE user_id=?",
+                (u.username, u.first_name, now(), u.id),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO users(user_id,username,first_name,source,first_seen,last_seen) "
+                "VALUES(?,?,?,?,?,?)",
+                (u.id, u.username, u.first_name, "organic", now(), now()),
+            )
+
+    src = (row["source"] if row and row["source"] else "organic")
+    uname = f"@{html.escape(u.username)}" if u.username else "none"
+    raw_body = msg.caption if msg.photo else msg.text
+    safe_body = html.escape(raw_body or "(no text provided)")
+
+    header = (
+        f"📩 <b>New Travel Query</b>\n"
+        f"• <b>Name:</b> {html.escape(u.full_name)}\n"
+        f"• <b>Username:</b> {uname}\n"
+        f"• <b>User ID:</b> <code>{u.id}</code>\n"
+        f"• <b>Source:</b> <code>{html.escape(str(src))}</code>\n\n"
+        f"{safe_body}"
+    )
+
+    delivered = False
+    for admin_id in ADMINS:
+        try:
+            if msg.photo:
+                photo_id = msg.photo[-1].file_id
+                await ctx.bot.send_photo(
+                    chat_id=admin_id,
+                    photo=photo_id,
+                    caption=header[:1024],
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await ctx.bot.send_message(
+                    chat_id=admin_id,
+                    text=header,
+                    parse_mode=ParseMode.HTML,
+                )
+            delivered = True
+        except TelegramError as e:
+            log.warning("Failed to forward query to admin %s: %s", admin_id, e)
+
+    if delivered:
+        await msg.reply_text(
+            f"✅ Got it! Your query has been sent straight to @{ADMIN_USERNAME}—we'll get back to you shortly."
+        )
+    else:
+        await msg.reply_text(
+            f"⚠️ Couldn't route your message right now. Please message @{ADMIN_USERNAME} directly."
+        )
+
 
 # ---------- join / leave tracking in channels & groups ----------
 async def on_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -132,74 +244,101 @@ async def on_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = new.user
     with conn:
         conn.execute("INSERT OR REPLACE INTO chats VALUES(?,?)", (ev.chat.id, ev.chat.title))
-        conn.execute("INSERT INTO events(ts,chat_id,chat_title,user_id,username,event,source) "
-                     "VALUES(?,?,?,?,?,?,?)",
-                     (now(), ev.chat.id, ev.chat.title, u.id, u.username, kind, source))
+        conn.execute(
+            "INSERT INTO events(ts,chat_id,chat_title,user_id,username,event,source) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (now(), ev.chat.id, ev.chat.title, u.id, u.username, kind, source),
+        )
         conn.execute("UPDATE users SET joined_channel=? WHERE user_id=?", (int(now_in), u.id))
+
 
 # ---------- admin commands ----------
 async def chats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update): return
+    if not is_admin(update):
+        return
     rows = conn.execute("SELECT chat_id,title FROM chats").fetchall()
-    await update.message.reply_text("\n".join(f"{r['title']} -> {r['chat_id']}" for r in rows)
-                                    or "No chats seen yet (add the bot as admin).")
+    await update.message.reply_text(
+        "\n".join(f"{r['title']} -> {r['chat_id']}" for r in rows)
+        or "No chats seen yet (add the bot as admin)."
+    )
+
 
 async def newlink(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/newlink <chat_id> <name>"""
-    if not is_admin(update): return
+    if not is_admin(update):
+        return
     if len(ctx.args) < 2:
         return await update.message.reply_text("Usage: /newlink <chat_id> <source_name>")
     try:
-        link = await ctx.bot.create_chat_invite_link(int(ctx.args[0]), name=" ".join(ctx.args[1:])[:32])
+        link = await ctx.bot.create_chat_invite_link(
+            int(ctx.args[0]), name=" ".join(ctx.args[1:])[:32]
+        )
         await update.message.reply_text(link.invite_link)
     except (ValueError, TelegramError) as e:
         await update.message.reply_text(f"Failed: {e}")
 
+
 async def stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/stats [days]"""
-    if not is_admin(update): return
+    if not is_admin(update):
+        return
     days = int(ctx.args[0]) if ctx.args and ctx.args[0].isdigit() else 7
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     q1 = lambda sql, *a: conn.execute(sql, a).fetchone()[0]
-    out = [f"📊 Bot users: {q1('SELECT COUNT(*) FROM users')} total, "
-           f"{q1('SELECT COUNT(*) FROM users WHERE first_seen>=?', since)} new in {days}d, "
-           f"{q1('SELECT COUNT(*) FROM users WHERE joined_channel=1')} in channel, "
-           f"{q1('SELECT COUNT(*) FROM users WHERE blocked=1')} blocked bot", "",
-           "By source (users / joined channel):"]
-    for r in conn.execute("SELECT source, COUNT(*) n, SUM(joined_channel) j FROM users "
-                          "GROUP BY source ORDER BY n DESC LIMIT 15"):
+    out = [
+        f"📊 Bot users: {q1('SELECT COUNT(*) FROM users')} total, "
+        f"{q1('SELECT COUNT(*) FROM users WHERE first_seen>=?', since)} new in {days}d, "
+        f"{q1('SELECT COUNT(*) FROM users WHERE joined_channel=1')} in channel, "
+        f"{q1('SELECT COUNT(*) FROM users WHERE blocked=1')} blocked bot",
+        "",
+        "By source (users / joined channel):",
+    ]
+    for r in conn.execute(
+        "SELECT source, COUNT(*) n, SUM(joined_channel) j FROM users "
+        "GROUP BY source ORDER BY n DESC LIMIT 15"
+    ):
         out.append(f"  • {r['source']}: {r['n']} / {r['j'] or 0}")
     out.append(f"\n📈 Chats, last {days}d")
     for c in conn.execute("SELECT chat_id,title FROM chats").fetchall():
-        e = lambda k: q1("SELECT COUNT(*) FROM events WHERE chat_id=? AND event=? AND ts>=?",
-                         c["chat_id"], k, since)
+        e = lambda k: q1(
+            "SELECT COUNT(*) FROM events WHERE chat_id=? AND event=? AND ts>=?",
+            c["chat_id"], k, since,
+        )
         j, l, k = e("join"), e("leave"), e("kick")
         try:
             total = await ctx.bot.get_chat_member_count(c["chat_id"])
         except TelegramError:
             total = "?"
         out.append(f"{c['title']}: +{j} -{l} (removed {k}) net {j-l-k:+d} | total {total}")
-        for s in conn.execute("SELECT source, COUNT(*) n FROM events WHERE chat_id=? AND "
-                              "event='join' AND ts>=? GROUP BY source ORDER BY n DESC LIMIT 5",
-                              (c["chat_id"], since)):
+        for s in conn.execute(
+            "SELECT source, COUNT(*) n FROM events WHERE chat_id=? AND "
+            "event='join' AND ts>=? GROUP BY source ORDER BY n DESC LIMIT 5",
+            (c["chat_id"], since),
+        ):
             out.append(f"    - {s['source']}: {s['n']}")
     await update.message.reply_text("\n".join(out))
 
+
 async def export(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update): return
+    if not is_admin(update):
+        return
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["user_id", "username", "first_name", "source", "first_seen",
-                "last_seen", "blocked", "joined_channel"])
+    w.writerow([
+        "user_id", "username", "first_name", "source", "first_seen",
+        "last_seen", "blocked", "joined_channel",
+    ])
     for r in conn.execute("SELECT * FROM users ORDER BY first_seen"):
         w.writerow(list(r))
     data = io.BytesIO(buf.getvalue().encode("utf-8"))
     data.name = "users.csv"
     await update.message.reply_document(data)
 
+
 async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """/broadcast <text>   (or reply to a message with /broadcast)"""
-    if not is_admin(update): return
+    if not is_admin(update):
+        return
     text = " ".join(ctx.args)
     src = update.message.reply_to_message
     if not text and not src:
@@ -224,25 +363,39 @@ async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     conn.execute("UPDATE users SET blocked=1 WHERE user_id=?", (uid,))
             except TelegramError:
                 failed += 1
-            await asyncio.sleep(0.05)      # stay under Telegram's ~30 msg/sec limit
-        await ctx.bot.send_message(update.effective_user.id,
-                                   f"Broadcast done: {sent} sent, {failed} failed/blocked.")
+            await asyncio.sleep(0.05)
+        await ctx.bot.send_message(
+            update.effective_user.id,
+            f"Broadcast done: {sent} sent, {failed} failed/blocked.",
+        )
+
     ctx.application.create_task(run())
+
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     log.error("Unhandled error", exc_info=ctx.error)
+
 
 # ---------- tiny health server (for Render/Koyeb-style hosts that need an open port) ----------
 def start_health_server():
     port = os.environ.get("PORT")
     if not port:
         return
+
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
-        def log_message(self, *a): pass
-    threading.Thread(target=HTTPServer(("0.0.0.0", int(port)), H).serve_forever,
-                     daemon=True).start()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *a):
+            pass
+
+    threading.Thread(
+        target=HTTPServer(("0.0.0.0", int(port)), H).serve_forever,
+        daemon=True,
+    ).start()
+
 
 def main():
     start_health_server()
@@ -250,12 +403,19 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(check_cb, pattern="^check$"))
     app.add_handler(ChatMemberHandler(on_chat_member, ChatMemberHandler.CHAT_MEMBER))
-    for name, fn in [("chats", chats_cmd), ("newlink", newlink), ("stats", stats),
-                     ("export", export), ("broadcast", broadcast)]:
+    for name, fn in [
+        ("chats", chats_cmd),
+        ("newlink", newlink),
+        ("stats", stats),
+        ("export", export),
+        ("broadcast", broadcast),
+    ]:
         app.add_handler(CommandHandler(name, fn))
+    app.add_handler(MessageHandler((filters.TEXT & ~filters.COMMAND) | filters.PHOTO, handle_query))
     app.add_error_handler(on_error)
     log.info("Bot starting (polling)...")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
