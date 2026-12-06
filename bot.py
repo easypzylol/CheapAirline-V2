@@ -34,9 +34,9 @@ def load_dotenv(path=".env"):
 load_dotenv()
 TOKEN = os.environ["BOT_TOKEN"]
 ADMINS = {int(x) for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
-ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "YourAdminUsername").lstrip("@")
-CHANNEL = os.environ.get("CHANNEL", "@senseiRedirect")
-CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "https://t.me/senseiRedirect")
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "easypzylol").lstrip("@")
+CHANNEL = os.environ.get("CHANNEL", "@SenseiRedirect")
+CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "https://t.me/SenseiRedirect")
 DB_PATH = os.environ.get("DB_PATH", "data/bot.db")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
