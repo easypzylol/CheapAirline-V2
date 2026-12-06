@@ -1,4 +1,4 @@
-"""CheapAirlinesBot v2.1 - funnel, analytics, and direct admin query routing (python-telegram-bot v21+)."""
+"""CheapAirlinesBot v2.2 - funnel, analytics, open query routing, and admin inspection (python-telegram-bot v21+)."""
 import asyncio
 import csv
 import html
@@ -85,38 +85,26 @@ def keyboard():
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📢 Join Channel", url=CHANNEL_LINK),
-            InlineKeyboardButton("💬 Direct to Admin", url=f"https://t.me/{ADMIN_USERNAME}"),
+            InlineKeyboardButton("💬 Connect to Admin", url=f"https://t.me/{ADMIN_USERNAME}"),
         ],
         [InlineKeyboardButton("✅ I joined", callback_data="check")],
     ])
 
 
-def build_welcome_text(name: str, returning: bool = False) -> str:
+def build_welcome_text() -> str:
     admin_at = f"@{html.escape(ADMIN_USERNAME)}"
     ch_link = html.escape(CHANNEL_LINK)
-    greeting = (
-        f"🎉 <b>Welcome back to our Travel Deals Bot, {name} 🔥!</b>"
-        if returning
-        else f"🎉 <b>Welcome to our Travel Deals Bot, {name} 🔥!</b>"
-    )
     return (
-        f"{greeting}\n\n"
-        f"✈️ Get ready for amazing travel deals and exclusive offers!\n"
-        f"📢 Join our channel for the latest updates: {ch_link}\n\n"
-        f"🌍 <b>What we send:</b>\n"
+        f"✈️ <b>Welcome to Cheap Airlines.</b>\n\n"
+        f"🔸 Registered but haven't started using our service yet? Discover a world of possibilities with Us !\n"
+        f"{ch_link}\n\n"
+        f"🌍 <b>We'll notify you about:</b>\n"
         f"• Flight deals and discounts\n"
         f"• Hotel offers\n"
         f"• Travel packages\n"
         f"• Last-minute deals\n\n"
-        f"Start your journey with us! 🧳\n\n"
-        f"<b>Direct to Admin ({admin_at}):</b> Send your full request right here and it goes straight to me:\n"
-        f"• <b>Name:</b>\n"
-        f"• <b>Email:</b>\n"
-        f"• <b>Hotel:</b> <i>(if needed)</i>\n"
-        f"• <b>Flight:</b> Airline(s) • Date &amp; Time • Screenshot <i>(if available)</i>\n"
-        f"• <b>Food:</b> No specific\n"
-        f"• <b>Any other services:</b>\n\n"
-        f"Need instant help? Ping {admin_at} anytime."
+        f"📩 <b>Query Form (Anything You Need):</b>\n"
+        f"Send your request, route, dates, budget, or screenshot right here—it goes straight to {admin_at}."
     )
 
 
@@ -139,9 +127,9 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "last_seen,joined_channel) VALUES(?,?,?,?,?,?,?)",
                 (u.id, u.username, u.first_name, source, now(), now(), int(joined)),
             )
-    name = html.escape(u.first_name or "there")
-    text = build_welcome_text(name, returning=bool(row))
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=keyboard())
+    await update.message.reply_text(
+        build_welcome_text(), parse_mode=ParseMode.HTML, reply_markup=keyboard()
+    )
 
 
 async def check_cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -180,13 +168,13 @@ async def handle_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 (u.id, u.username, u.first_name, "organic", now(), now()),
             )
 
-    src = (row["source"] if row and row["source"] else "organic")
+    src = row["source"] if row and row["source"] else "organic"
     uname = f"@{html.escape(u.username)}" if u.username else "none"
     raw_body = msg.caption if msg.photo else msg.text
     safe_body = html.escape(raw_body or "(no text provided)")
 
     header = (
-        f"📩 <b>New Travel Query</b>\n"
+        f"📩 <b>New Query</b>\n"
         f"• <b>Name:</b> {html.escape(u.full_name)}\n"
         f"• <b>Username:</b> {uname}\n"
         f"• <b>User ID:</b> <code>{u.id}</code>\n"
@@ -217,7 +205,7 @@ async def handle_query(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if delivered:
         await msg.reply_text(
-            f"✅ Got it! Your query has been sent straight to @{ADMIN_USERNAME}—we'll get back to you shortly."
+            f"✅ Got it! Your query has been sent to @{ADMIN_USERNAME}—we'll get back to you soon."
         )
     else:
         await msg.reply_text(
@@ -253,6 +241,30 @@ async def on_chat_member(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- admin commands ----------
+async def users_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """/users [limit] - lists recent users with username, user_id, and channel status"""
+    if not is_admin(update):
+        return
+    limit = int(ctx.args[0]) if ctx.args and ctx.args[0].isdigit() else 25
+    limit = max(1, min(limit, 100))
+    rows = conn.execute(
+        "SELECT user_id, username, first_name, joined_channel, source "
+        "FROM users ORDER BY last_seen DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    if not rows:
+        return await update.message.reply_text("No users recorded yet.")
+    lines = [f"👥 <b>Recent Users (top {len(rows)}):</b>"]
+    for r in rows:
+        uname = f"@{html.escape(r['username'])}" if r["username"] else "no username"
+        ch = "✅" if r["joined_channel"] else "—"
+        lines.append(
+            f"• {ch} <code>{r['user_id']}</code> | {uname} | {html.escape(r['first_name'] or '')} "
+            f"(<code>{html.escape(r['source'] or 'organic')}</code>)"
+        )
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
 async def chats_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
@@ -404,6 +416,7 @@ def main():
     app.add_handler(CallbackQueryHandler(check_cb, pattern="^check$"))
     app.add_handler(ChatMemberHandler(on_chat_member, ChatMemberHandler.CHAT_MEMBER))
     for name, fn in [
+        ("users", users_cmd),
         ("chats", chats_cmd),
         ("newlink", newlink),
         ("stats", stats),
